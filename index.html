@@ -547,6 +547,7 @@ function startAuthedApp() {
   if (typeof loadTasks === 'function') loadTasks();
   if (typeof initProjectsFBSync === 'function') initProjectsFBSync();
   if (typeof initTgFBSync === 'function') initTgFBSync();
+  if (typeof initSmsFBSync === 'function') initSmsFBSync();
   if (typeof renderAll === 'function') renderAll();
 }
 
@@ -555,6 +556,10 @@ auth.onAuthStateChanged(user => {
   if (!ov) return;
   if (user) {
     ov.classList.add('hidden');
+    fbListeners = {};
+    window._projSync = false;
+    window._tgSync = false;
+    window._smsSync = false;
     startAuthedApp();
   } else {
     ov.classList.remove('hidden');
@@ -1582,22 +1587,45 @@ function loadTasks() {
   attachFBListener(skKey());
 }
 
+function normalizeTasks(v) {
+  if (Array.isArray(v)) return v;
+  if (v && typeof v === 'object') return Object.values(v);
+  return [];
+}
+
+function applyFbTasks(key, fbData) {
+  localStorage.setItem(key, JSON.stringify(fbData));
+  if (key === skKey()) {
+    tasks = fbData;
+    renderAll();
+  }
+}
+
 function attachFBListener(key) {
-  // Detach previous listener if exists
   if (fbListeners[key]) return; // already attached
   fbListeners[key] = true;
   db.ref(key).on('value', snap => {
-    const fbData = snap.val();
-    if (fbData && Array.isArray(fbData)) {
-      localStorage.setItem(key, JSON.stringify(fbData));
-      // Only update UI if this is the active branch
-      if (key === skKey()) {
-        tasks = fbData;
-        renderAll();
-      }
-    }
+    if (!snap.exists()) return;
+    applyFbTasks(key, normalizeTasks(snap.val()));
+  }, err => {
+    console.warn('Firebase listener error:', key, err);
+    fbListeners[key] = false;
+    if (firebase.auth().currentUser) setTimeout(() => attachFBListener(key), 2000);
   });
 }
+
+function refreshTasksFromFirebase() {
+  if (!firebase.auth().currentUser) return;
+  db.ref(skKey()).once('value').then(snap => {
+    if (!snap.exists()) return;
+    applyFbTasks(skKey(), normalizeTasks(snap.val()));
+  }).catch(err => console.warn('Firebase refresh error:', err));
+}
+
+setInterval(() => {
+  if (document.visibilityState === 'visible') refreshTasksFromFirebase();
+}, 5000);
+window.addEventListener('focus', refreshTasksFromFirebase);
 
 function saveTasks() {
   localStorage.setItem(skKey(), JSON.stringify(tasks));
@@ -1999,7 +2027,8 @@ function clearManual() {
 function cycleStatus(id) {
   const t = tasks.find(x => x.id === id); if (!t) return;
   const c = ['На исполнении','Исполнено','Снято с контроля'];
-  const oldStatus = t.status || 'На исполнении';
+  let oldStatus = t.status || 'На исполнении';
+  if (!c.includes(oldStatus)) oldStatus = 'На исполнении';
   const i = c.indexOf(oldStatus);
   t.status = c[(i+1) % c.length];
   if (t.status === 'Исполнено' && !t.dateFact) t.dateFact = new Date().toISOString().split('T')[0];
@@ -3287,6 +3316,8 @@ function autoCheckDeadlines() {
 
 // ── FIREBASE SYNC for SMS data ───────────────────
 function initSmsFBSync() {
+  if (!firebase.auth().currentUser || window._smsSync) return;
+  window._smsSync = true;
   db.ref('sms_settings').on('value', snap => {
     const data = snap.val();
     if (data && data.apiKey) {
@@ -3861,6 +3892,21 @@ function alinaCall(message, bub){
     })
     .catch(function(e){ clearTimeout(_to); bub.innerHTML='<span style="color:var(--err)">'+((e&&e.name==="AbortError")?"Что-то я долго думаю — попробуйте ещё раз или проще.":"Не удалось связаться со мной. Проверьте подключение.")+'</span>'; });
 }
+function alinaDataContext(){
+  var out=[];
+  try {
+    for (var i=0;i<getAllTaskSources().length;i++){
+      var src=getAllTaskSources()[i], arr=[];
+      try{ arr=JSON.parse(localStorage.getItem(src.key)||'[]'); }catch(e){ continue; }
+      if(!arr.length) continue;
+      var over=0, done=0;
+      for(var j=0;j<arr.length;j++){ var st=calcStatus(arr[j]); if(st==='Просрочено')over++; else if(st==='Исполнено'||st==='Выполнено с нарушением срока')done++; }
+      out.push('['+src.name+'] всего '+arr.length+', просрочено '+over+', исполнено '+done);
+      for(var k=0;k<Math.min(arr.length,80);k++){ var t=arr[k]; out.push('- '+(t.task||'')+' | '+(t.responsible||'')+' | план: '+(t.datePlan||'—')+' | факт: '+(t.dateFact||'—')+' | '+calcStatus(t)); }
+    }
+  } catch(e){}
+  return out.join('\n').slice(0,12000);
+}
 function alinaSend(q){
   var inp=document.getElementById("alina-q");
   var explicit=(typeof q==="string" && q);
@@ -3869,7 +3915,8 @@ function alinaSend(q){
   if(inp) inp.value="";
   alinaPush("u", alinaEsc(msg));
   var bub=alinaPush("a","…");
-  alinaCall(msg, bub);
+  var full=msg+'\n\nАКТУАЛЬНЫЕ ДАННЫЕ ИЗ БАЗЫ (используй их в ответе):\n'+alinaDataContext();
+  alinaCall(full, bub);
 }
 function alinaPhoto(){ var f=document.getElementById("alina-file"); if(f){ f.value=""; f.click(); } }
 function alinaImgBatch(files,bub){
